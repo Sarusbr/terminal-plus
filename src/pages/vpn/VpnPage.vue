@@ -8,7 +8,7 @@ import { confirm, toast } from "../../stores/ui";
 import { fmtBytes } from "../../stores/transfers";
 import {
   vpn, OC_PROTOCOLS, appModeSupported, newProfile, saveProfile, removeProfile, connect, disconnect,
-  installComponent, refreshComponent, fmtDuration, pinList, type VpnProfile, type VpnMode,
+  installComponent, refreshComponent, fmtDuration, pinList, checkStaleRoutes, fixStaleRoutes, type VpnProfile, type VpnMode,
 } from "../../stores/vpn";
 
 const editing = ref<VpnProfile | null>(null);
@@ -93,6 +93,7 @@ const sorted = computed(() => [...vpn.profiles].sort((a, b) => Number(live(b.id)
 
 onMounted(() => {
   refreshComponent();
+  checkStaleRoutes();
   tick = window.setInterval(async () => {
     now.value = Date.now();
     for (const s of await invoke<typeof vpn.status[string][]>("vpn_list").catch(() => [])) vpn.status[s.id] = { ...vpn.status[s.id], ...s };
@@ -163,6 +164,16 @@ onBeforeUnmount(() => clearInterval(tick));
         <button type="submit" class="btn primary"><Icon name="check" :size="14" /> Kaydet</button>
       </div>
     </form>
+
+    <div v-if="vpn.staleRoutes.length" class="stale">
+      <Icon name="alert" :size="15" />
+      <div class="stale-text">
+        <b>Önceki VPN oturumundan kalan rota</b>
+        <span v-for="r in vpn.staleRoutes" :key="r.ip"><code>{{ r.ip }} → {{ r.gateway }}</code></span>
+        <span class="muted">Bu sunucuya (ve üzerindeki sitelere) erişimi engelliyor. Temizlemek için yönetici şifresi istenir.</span>
+      </div>
+      <button class="btn primary" @click="fixStaleRoutes"><Icon name="broom" :size="14" /> Temizle</button>
+    </div>
 
     <div class="list">
       <div v-if="!vpn.profiles.length && !editing" class="empty">
@@ -250,6 +261,10 @@ onBeforeUnmount(() => clearInterval(tick));
 .dl { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
 .dl .bar { display: inline-block; width: 90px; height: 3px; border-radius: 2px; background: rgb(var(--fg-rgb) / 0.08); overflow: hidden; }
 .dl .bar i { display: block; height: 100%; background: var(--accent); transition: width .2s; }
+.stale { display: flex; align-items: center; gap: 12px; margin: 10px 12px 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--warn); color: var(--warn); font-size: 12px; }
+.stale-text { flex: 1; display: flex; flex-direction: column; gap: 3px; color: var(--fg); }
+.stale-text b { color: var(--warn); font-weight: 500; }
+.stale-text code { font-family: var(--font-mono); }
 .list { flex: 1; overflow: auto; padding: 10px 12px 20px; display: flex; flex-direction: column; gap: 8px; }
 .empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 60px 0; color: var(--muted); }
 .card { flex: none; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }

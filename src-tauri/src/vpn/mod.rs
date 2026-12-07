@@ -148,6 +148,27 @@ fn guarded<R: Runtime>(app: AppHandle<R>, id: String, c: Arc<Conn>, f: impl FnOn
     });
 }
 
+/// IPv4 addresses of a VPN server ("vpn.x.com", "1.2.3.4:9400", "https://h:443/path").
+/// The connect scripts add a host route to these via the current gateway; they are what
+/// can be left behind (and break access to that server) if the script never undoes it.
+pub(crate) fn server_ips(server: &str) -> Vec<String> {
+    use std::net::ToSocketAddrs;
+    let s = server.trim();
+    let s = s.split("://").last().unwrap_or(s);
+    let host_port = s.split('/').next().unwrap_or(s);
+    let host = match host_port.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    let mut ips: Vec<String> = (host, 443)
+        .to_socket_addrs()
+        .map(|it| it.filter(|a| a.is_ipv4()).map(|a| a.ip().to_string()).collect())
+        .unwrap_or_default();
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
 /// Wait until something listens on 127.0.0.1:`port`.
 fn wait_port(port: u16, max: Duration) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -513,9 +534,21 @@ fn start_root<R: Runtime>(app: &AppHandle<R>, id: &str, conn: Arc<Conn>, parser:
     if let Some(i) = &iface {
         args.insert(0, format!("--interface={}", sh(i)));
     }
+    // Host routes to the VPN server(s) that vpnc-script adds via the current gateway. If the
+    // script's own "disconnect" never runs (killed, network changed), they stay and make that
+    // server unreachable — so clear them before connecting and always after openconnect ends.
+    let ips = server_ips(l.args.last().map(String::as_str).unwrap_or(""));
+    let del = if cfg!(target_os = "macos") { "/sbin/route -n delete -host \"$ip\"" } else { "ip route del \"$ip\"" };
     let body = format!(
-        "#!/bin/sh\nLC_ALL=C; export LC_ALL\n{prog} {args} --pid-file={pid} < {fifo} >> {log} 2>&1 &\nOC=$!\n\
-         ( while [ -e {ctrl} ] && kill -0 $OC 2>/dev/null; do sleep 1; done; kill -INT $OC 2>/dev/null; sleep 4; kill -9 $OC 2>/dev/null ) >/dev/null 2>&1 &\nexit 0\n",
+        "#!/bin/sh\nLC_ALL=C; export LC_ALL\n\
+         clean() {{ for ip in {ips} $(grep -oE 'add host [0-9.]+' {log} 2>/dev/null | awk '{{print $3}}' | sort -u); do {del} >/dev/null 2>&1; done; }}\n\
+         clean\n\
+         {prog} {args} --pid-file={pid} < {fifo} >> {log} 2>&1 &\nOC=$!\n\
+         ( while [ -e {ctrl} ] && kill -0 $OC 2>/dev/null; do sleep 1; done; kill -TERM $OC 2>/dev/null; \
+           i=0; while kill -0 $OC 2>/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done; \
+           kill -9 $OC 2>/dev/null; sleep 1; clean ) >/dev/null 2>&1 &\nexit 0\n",
+        ips = ips.join(" "),
+        del = del,
         prog = sh(&l.program.to_string_lossy()),
         args = args.join(" "),
         pid = sh(&pid_file.to_string_lossy()),
@@ -838,6 +871,8 @@ $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.EnvironmentVariables['LC_ALL'] = 'C'
+$ips = @({ips})
+foreach ($ip in $ips) {{ route.exe delete $ip 2>$null | Out-Null }}
 $proc = [System.Diagnostics.Process]::Start($psi)
 Set-Content -Path '{pid}' -Value $proc.Id
 $out = New-Object System.IO.FileStream('{out}', 'Append', 'Write', 'ReadWrite', 1)
@@ -851,6 +886,8 @@ $cookie = $null
 while ((Test-Path '{ctrl}') -and -not $proc.HasExited) {{ Start-Sleep -Milliseconds 700 }}
 if (-not $proc.HasExited) {{ $proc.Kill() }}
 Start-Sleep -Milliseconds 500
+# vpnc-script's disconnect doesn't run after Kill(): drop the host routes it added.
+foreach ($ip in $ips) {{ route.exe delete $ip 2>$null | Out-Null }}
 $out.Dispose(); $err.Dispose()
 "#,
         pipe = pipe_name,
@@ -860,6 +897,15 @@ $out.Dispose(); $err.Dispose()
         out = q(&out_log.to_string_lossy()),
         err = q(&err_log.to_string_lossy()),
         ctrl = q(&ctrl.to_string_lossy()),
+        ips = {
+            let mut v = server_ips(l.args.last().map(String::as_str).unwrap_or(""));
+            if let Some(u) = vars.get("CONNECT_URL").or(vars.get("HOST")) {
+                v.extend(server_ips(u));
+            }
+            v.sort();
+            v.dedup();
+            v.iter().map(|i| format!("'{i}'")).collect::<Vec<_>>().join(",")
+        },
     );
     std::fs::write(&script, ps).map_err(|e| e.to_string())?;
     *c.ctl.lock().unwrap() = Some(Ctl::Root { ctrl: ctrl.clone() });
@@ -1077,6 +1123,104 @@ pub fn shutdown(state: &VpnState, keep_global: bool) {
     }
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleRoute {
+    pub ip: String,
+    pub gateway: String,
+}
+
+/// `route -n get` output (macOS) → (gateway, flags).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_route_get(out: &str) -> (Option<String>, String) {
+    let field = |k: &str| out.lines().find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().to_string()));
+    (field("gateway:"), field("flags:").unwrap_or_default())
+}
+
+/// A pinned host route to `ip` that goes through a gateway other than today's default one:
+/// what a VPN session leaves behind when its disconnect script never ran.
+#[cfg(target_os = "macos")]
+fn stale_route(ip: &str, default_gw: &Option<String>) -> Option<StaleRoute> {
+    let out = std::process::Command::new("/sbin/route").args(["-n", "get", ip]).output().ok()?;
+    let (gw, flags) = parse_route_get(&String::from_utf8_lossy(&out.stdout));
+    let gw = gw?;
+    let host_static = flags.contains("HOST") && flags.contains("STATIC");
+    (host_static && Some(&gw) != default_gw.as_ref() && !gw.starts_with("utun")).then(|| StaleRoute { ip: ip.into(), gateway: gw })
+}
+
+#[cfg(target_os = "linux")]
+fn stale_route(ip: &str, default_gw: &Option<String>) -> Option<StaleRoute> {
+    let out = std::process::Command::new("ip").args(["route", "show", &format!("{ip}/32")]).output().ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
+    let gw = line.split_whitespace().skip_while(|w| *w != "via").nth(1)?.to_string();
+    (Some(&gw) != default_gw.as_ref()).then(|| StaleRoute { ip: ip.into(), gateway: gw })
+}
+
+/// Leftover host routes to the given VPN servers (none while a global VPN is up).
+#[tauri::command]
+pub async fn vpn_stale_routes(state: State<'_, VpnState>, servers: Vec<String>) -> Result<Vec<StaleRoute>, String> {
+    let global_up = state.conns.lock().unwrap().values().any(|c| {
+        let s = c.status.lock().unwrap();
+        s.mode == "global" && s.state != "error" && s.state != "disconnected"
+    });
+    if global_up {
+        return Ok(vec![]);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let default_gw = if cfg!(target_os = "macos") {
+                std::process::Command::new("/sbin/route").args(["-n", "get", "default"]).output().ok()
+                    .and_then(|o| parse_route_get(&String::from_utf8_lossy(&o.stdout)).0)
+            } else {
+                std::process::Command::new("ip").args(["route", "show", "default"]).output().ok()
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().skip_while(|w| *w != "via").nth(1).map(String::from))
+            };
+            let mut ips: Vec<String> = servers.iter().flat_map(|s| server_ips(s)).collect();
+            ips.sort();
+            ips.dedup();
+            ips.iter().filter_map(|ip| stale_route(ip, &default_gw)).collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = servers;
+        Ok(vec![])
+    }
+}
+
+/// Delete leftover host routes (asks for the admin password once).
+#[tauri::command]
+pub async fn vpn_fix_routes(ips: Vec<String>) -> Result<(), String> {
+    let ips: Vec<String> = ips.into_iter().filter(|i| i.parse::<std::net::Ipv4Addr>().is_ok()).collect();
+    if ips.is_empty() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let cmd = ips.iter().map(|i| format!("/sbin/route -n delete -host {i}")).collect::<Vec<_>>().join("; ");
+            let out = std::process::Command::new("osascript")
+                .args(["-e", &format!("do shell script \"{cmd}\" with prompt \"Terminal Plus önceki VPN oturumundan kalan rotayı kaldırmak için yönetici izni istiyor.\" with administrator privileges")])
+                .output()
+                .map_err(|e| e.to_string())?;
+            return if out.status.success() { Ok(()) } else { Err("Yönetici izni verilmedi".into()) };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cmd = ips.iter().map(|i| format!("ip route del {i}")).collect::<Vec<_>>().join("; ");
+            let ok = std::process::Command::new("pkexec").args(["/bin/sh", "-c", &cmd]).status().map(|s| s.success()).unwrap_or(false);
+            return if ok { Ok(()) } else { Err("Yönetici izni verilmedi".into()) };
+        }
+        #[allow(unreachable_code)]
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub fn vpn_secret_exists(id: String) -> bool {
     secrets::get(&secrets::account("vpw", &id)).is_some()
@@ -1202,6 +1346,15 @@ echo 'Configured as 10.9.9.9, with SSL connected'\ntrap 'exit 0' INT TERM\nwhile
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         assert!(vpn_list(h.state()).await.unwrap().is_empty(), "not cleaned up after disconnect");
+        // The watcher removes its session dir right after; let it finish.
+        for _ in 0..20 {
+            let left = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|e| {
+                e.file_name().to_string_lossy().starts_with("tp-vpn-")
+                    && std::fs::read_to_string(e.path().join("meta.json")).map(|m| m.contains("\"dl\"")).unwrap_or(false)
+            });
+            if !left { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1318,6 +1471,15 @@ echo 'Configured as 10.9.9.9, with SSL connected'\ntrap 'exit 0' INT TERM\nwhile
         };
         assert_eq!(s.error_kind.as_deref(), Some("cert"), "{:?}", s.error);
         assert_eq!(s.pin.as_deref(), Some(p[3]));
+    }
+
+    #[test]
+    fn server_ips_and_route_parsing() {
+        assert_eq!(server_ips("95.70.236.222:9400"), vec!["95.70.236.222"]);
+        assert_eq!(server_ips("https://95.70.236.222:443/ssl-vpn"), vec!["95.70.236.222"]);
+        assert_eq!(server_ips("10.0.0.5"), vec!["10.0.0.5"]);
+        let out = "   route to: 95.70.236.222\ndestination: 95.70.236.222\n    gateway: 192.168.2.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n";
+        assert_eq!(parse_route_get(out), (Some("192.168.2.1".into()), "<UP,GATEWAY,HOST,DONE,STATIC>".into()));
     }
 
     #[test]

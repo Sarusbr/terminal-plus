@@ -51,6 +51,8 @@ export const vpn = reactive({
   status: {} as Record<string, VpnStatus>,
   download: null as null | { component: string; done: number; total: number },
   component: "unknown" as "unknown" | "downloaded" | "system" | "missing",
+  /** Host routes to VPN servers left by an earlier session (they block that server). */
+  staleRoutes: [] as { ip: string; gateway: string }[],
 });
 
 const persist = () => api.storeSave("vpn", vpn.profiles);
@@ -63,6 +65,27 @@ export async function loadVpn() {
   if (adopted.length) toast(`Önceki oturumdan açık VPN: ${adopted.map((a) => a.name).join(", ")}`);
   for (const s of await invoke<VpnStatus[]>("vpn_list").catch(() => [])) vpn.status[s.id] = s;
   await refreshComponent();
+  if (await checkStaleRoutes())
+    toast(`VPN sunucusuna (${vpn.staleRoutes.map((r) => r.ip).join(", ")}) erişimi engelleyen eski bir rota var — VPN sayfasından temizleyebilirsin`);
+}
+
+/** Look for leftover host routes to any profile's server. Returns true when found. */
+export async function checkStaleRoutes(): Promise<boolean> {
+  const servers = vpn.profiles.map((p) => p.server).filter(Boolean);
+  vpn.staleRoutes = servers.length ? await invoke<{ ip: string; gateway: string }[]>("vpn_stale_routes", { servers }).catch(() => []) : [];
+  return vpn.staleRoutes.length > 0;
+}
+
+export async function fixStaleRoutes(): Promise<boolean> {
+  try {
+    await invoke("vpn_fix_routes", { ips: vpn.staleRoutes.map((r) => r.ip) });
+  } catch (e) {
+    toast(String(e));
+    return false;
+  }
+  const left = await checkStaleRoutes();
+  toast(left ? "Rota silinemedi" : "Eski rota temizlendi");
+  return !left;
 }
 
 export async function refreshComponent() {
@@ -151,6 +174,8 @@ const reconnecting = new Set<string>();
 async function onStatus(s: VpnStatus) {
   const prev = vpn.status[s.id];
   vpn.status[s.id] = s;
+  // After any failure or disconnect, a leftover route is a likely culprit: check for it.
+  if (s.state === "error" || s.state === "disconnected") setTimeout(checkStaleRoutes, 1500);
   const w = waiters.get(s.id);
   if (s.state === "connected") {
     reconnecting.delete(s.id);
